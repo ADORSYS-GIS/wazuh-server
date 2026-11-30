@@ -58,13 +58,33 @@ jobs:
           cat checksums.sha256
 
       - name: Commit and push checksums
+        if: github.actor != 'dependabot[bot]'
+        env:
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [[ -n $(git status --porcelain checksums.sha256) ]]; then
+          set -euo pipefail
+          if [[ -n $(git status --porcelain) ]]; then
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             git add checksums.sha256
             git commit -m "chore: update checksums [skip ci]"
-            git push origin ${{ github.head_ref || github.ref_name }}
+            if [[ "$TARGET_BRANCH" == "main" ]]; then
+              BRANCH="bot/update-checksums"
+              # Reuse a single bot branch + PR: pushing to protected main fails
+              # (GH006) and a new branch per run leaves stale PRs behind.
+              git branch -f "$BRANCH" HEAD
+              git push --force origin "$BRANCH"
+              PR_NUMBER=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+              if [[ -z "$PR_NUMBER" ]]; then
+                gh pr create --base main --head "$BRANCH" \
+                  --title "chore: update checksums [skip ci]" \
+                  --body "Automated update of checksums.sha256"
+              fi
+            else
+              git push origin "$TARGET_BRANCH"
+            fi
           else
-            echo "No checksum changes to commit"
+            echo "No changes to commit"
           fi
 
   # ============================================
@@ -73,7 +93,9 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
-    if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix/')) && github.event_name == 'push'
+    # Dependabot PRs (and auto-merges attributed to dependabot) have read-only
+    # secrets, so RELEASE_PAT is unavailable. Skip instead of failing.
+    if: github.actor != 'dependabot[bot]' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix/')) && github.event_name == 'push'
     permissions:
       contents: write
       pull-requests: write
@@ -235,6 +257,8 @@ jobs:
           fi
 
   secret-scan:
+    # Dependabot PRs get read-only secrets, so NOTIFY_WEBHOOK_URL is empty.
+    if: github.actor != 'dependabot[bot]'
     name: Secret Scan
     uses: ADORSYS-GIS/adorsys-ci-cd-templates/.github/workflows/secret-scan.yml@db2f1dbe7eb5efbcb06aa80ad3719fc1675c37bf
     with:
@@ -435,9 +459,30 @@ jobs:
 
       - name: Update checksums in repository
         if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
+          set -euo pipefail
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add checksums.sha256
-          git commit -m "chore: update checksums for ${{ steps.tag.outputs.name }}" || echo "No changes to commit"
-          git push
+          if git diff --cached --quiet; then
+            echo "No checksum changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: update checksums for ${{ steps.tag.outputs.name }}"
+          if [[ "$TARGET_BRANCH" == "main" ]]; then
+            BRANCH="bot/update-checksums"
+            git branch -f "$BRANCH" HEAD
+            git push --force origin "$BRANCH"
+            PR_NUMBER=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+            if [[ -z "$PR_NUMBER" ]]; then
+              gh pr create --base main --head "$BRANCH" \
+                --title "chore: update checksums for ${{ steps.tag.outputs.name }}" \
+                --body "Automated checksum update from release ${{ steps.tag.outputs.name }}"
+            fi
+          else
+            git push origin "$TARGET_BRANCH"
+          fi
